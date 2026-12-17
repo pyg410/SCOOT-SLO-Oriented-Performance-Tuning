@@ -49,7 +49,6 @@ def parse_space_from_bayesmark(api_config) -> DesignSpace:
 
 
 def ensure_hard_constr(samples, max_sequence_length):
-    samples = samples.apply(prefix_chunked_update, axis=1)
     samples = samples.apply(update_max_num_batched_tokens, axis=1, max_sequence_length=max_sequence_length)
     samples.loc[samples['max_num_batched_tokens'] < samples['max_num_seqs'], 'max_num_seqs'] = samples['max_num_batched_tokens']
     return samples
@@ -62,22 +61,4 @@ def update_max_num_batched_tokens(row, max_sequence_length=4096):
         print(f'update_max_num_batched_tokensupdate_max_num_batched_tokens: max_sequence_length={max_sequence_length},'
               f'updated_max_num_batched_tokens={row["max_num_batched_tokens"]}')
     # Return the updated row
-    return row
-
-
-def prefix_chunked_update(row):
-    if row['enable_prefix_caching'] and row['enable_chunked_prefill']:
-        # If both enable_prefix_caching and enable_chunked_prefill are True, then randomly select one or both of them to be False
-        random_choice = np.random.choice([1, 2], p=[0.67, 0.33])
-        if random_choice == 1:
-            # Randomly select one to be False
-            if np.random.rand() > 0.5:
-                row['enable_prefix_caching'] = False
-            else:
-                row['enable_chunked_prefill'] = False
-        else:
-            # Select both of them to be False
-            row['enable_prefix_caching'] = False
-            row['enable_chunked_prefill'] = False
-
     return row

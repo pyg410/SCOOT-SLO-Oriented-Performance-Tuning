@@ -12,6 +12,10 @@ from datetime import datetime, timedelta
 from typing import AsyncGenerator, List, Optional, Tuple
 
 import numpy as np
+from runtime_config import load_config
+from process_lifecycle import atomic_json
+from clients.request_lifecycle import run_requests
+from clients import backend_request_func
 from clients.backend_request_func import (ASYNC_REQUEST_FUNCS, RequestFuncInput,
                                                 RequestFuncOutput)
 from tqdm.asyncio import tqdm
@@ -211,7 +215,7 @@ def calculate_metrics(
     latencies = []
     for i in range(len(outputs)):
         if outputs[i].success:
-            output_len = len(tokenizer(outputs[i].generated_text).input_ids)
+            output_len = outputs[i].output_tokens or len(tokenizer(outputs[i].generated_text, add_special_tokens=False).input_ids)
             actual_output_lens.append(output_len)
             total_input += input_requests[i][1]
             if output_len > 1:
@@ -230,14 +234,14 @@ def calculate_metrics(
         request_throughput=completed / dur_s,
         input_throughput=total_input / dur_s,
         output_throughput=sum(actual_output_lens) / dur_s,
-        p95_latency_ms=np.percentile(latencies, 95) * 1000,
+        p95_latency_ms=np.percentile(latencies or [0], 95) * 1000,
         mean_ttft_ms=np.mean(ttfts or 0) *
                      1000,  # ttfts is empty if streaming is not supported by backend
         median_ttft_ms=np.median(ttfts or 0) * 1000,
         p99_ttft_ms=np.percentile(ttfts or 0, 99) * 1000,
-        mean_tpot_ms=np.mean(tpots) * 1000,
-        median_tpot_ms=np.median(tpots) * 1000,
-        p99_tpot_ms=np.percentile(tpots, 99) * 1000,
+        mean_tpot_ms=np.mean(tpots or [0]) * 1000,
+        median_tpot_ms=np.median(tpots or [0]) * 1000,
+        p99_tpot_ms=np.percentile(tpots or [0], 99) * 1000,
     )
 
     return metrics, actual_output_lens
@@ -252,6 +256,8 @@ async def benchmark(
         use_beam_search: bool,
         request_rate: float,
         disable_tqdm: bool,
+        drain_timeout=30,
+        control_stdin=False,
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS.get(backend)
@@ -263,23 +269,10 @@ async def benchmark(
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
 
     benchmark_start_time = time.perf_counter()
-    tasks = []
-    async for request in get_request(input_requests, request_rate):
-        prompt, prompt_len, output_len = request
-        request_func_input = RequestFuncInput(
-            model=model_id,
-            prompt=prompt,
-            api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            best_of=best_of,
-            use_beam_search=use_beam_search,
-        )
-        tasks.append(
-            asyncio.create_task(
-                request_func(request_func_input=request_func_input,
-                             pbar=pbar)))
-    outputs: List[RequestFuncOutput] = await asyncio.gather(*tasks)
+    outputs, request_lifecycle = await run_requests(
+        input_requests, request_func, model_id, api_url, request_rate,
+        best_of, use_beam_search, pbar, drain_timeout=drain_timeout,
+        control_stdin=control_stdin)
 
     if not disable_tqdm:
         pbar.close()
@@ -322,6 +315,7 @@ async def benchmark(
     print("=" * 50)
 
     result = {
+        "request_lifecycle": request_lifecycle,
         "duration": benchmark_duration,
         "completed": metrics.completed,
         "total_input_tokens": metrics.total_input,
@@ -358,7 +352,9 @@ async def benchmark_pressure_test(
         request_rate: float,
         disable_tqdm: bool,
         max_concurrent_requests: int,  # 新增的最大并发请求数
-        ignore_eos: bool = True
+        ignore_eos: bool = True,
+        drain_timeout=30,
+        control_stdin=False,
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS.get(backend)
@@ -369,39 +365,10 @@ async def benchmark_pressure_test(
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
     benchmark_start_time = time.perf_counter()
 
-    # 创建信号量以限制并发请求数
-    semaphore = asyncio.Semaphore(max_concurrent_requests)
-
-    # 存储所有任务的列表
-    tasks = []
-    outputs = []
-
-    async def sem_task(request):
-        async with semaphore:
-            prompt, prompt_len, output_len = request
-            request_func_input = RequestFuncInput(
-                model=model_id,
-                prompt=prompt,
-                api_url=api_url,
-                prompt_len=prompt_len,
-                output_len=output_len,
-                best_of=best_of,
-                use_beam_search=use_beam_search,
-            )
-
-            output = await request_func(request_func_input=request_func_input, 
-                                        pbar=pbar,
-                                        tokenizer=tokenizer,
-                                        ignore_eos=ignore_eos)
-            return output
-
-
-    async for request in get_request(input_requests, request_rate):
-        task = asyncio.create_task(sem_task(request))
-        tasks.append(task)
-
-    # 使用 asyncio.gather 等待所有任务完成
-    outputs = await asyncio.gather(*tasks)
+    outputs, request_lifecycle = await run_requests(
+        input_requests, request_func, model_id, api_url, request_rate,
+        best_of, use_beam_search, pbar, concurrency=max_concurrent_requests,
+        drain_timeout=drain_timeout, control_stdin=control_stdin)
 
     if not disable_tqdm:
         pbar.close()
@@ -441,6 +408,7 @@ async def benchmark_pressure_test(
     print("{:<40} {:<10.2f}".format("P99 TPOT (ms):", metrics.p99_tpot_ms))
     print("=" * 50)
     result = {
+        "request_lifecycle": request_lifecycle,
         "duration": benchmark_duration,
         "completed": metrics.completed,
         "total_input_tokens": metrics.total_input,
@@ -468,6 +436,13 @@ async def benchmark_pressure_test(
 
 
 def main(args: argparse.Namespace):
+    config = load_config(args.config)
+    for key, value in config['benchmark'].items():
+        setattr(args, key, value)
+    args.trust_remote_code = config['server']['trust_remote_code']
+    backend_request_func.SAMPLING = config['benchmark']
+    if args.best_of != 1 or args.use_beam_search:
+        raise ValueError('Streaming SLO benchmark requires best_of=1 and no beam search')
     print(args)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -486,21 +461,6 @@ def main(args: argparse.Namespace):
             api_url_list.append(f"http://{args.host}:{int(port)}{args.endpoint}")
 
     api_url = ','.join(api_url_list)
-
-    def check_port(port):
-
-        import socket
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        result = sock.connect_ex((f'{args.host}', port))
-        sock.close()
-        return result == 0
-
-    # wait for the model server is connected
-    for i in range(1000):
-        if all([check_port(int(port)) for port in ports_list]):
-            break
-        else:
-            time.sleep(1)
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_id,
                                                  trust_remote_code=args.trust_remote_code)
@@ -542,7 +502,7 @@ def main(args: argparse.Namespace):
                                   output_len in input_requests]
         else:
             assert (
-                    tokenizer.chat_template or tokenizer.default_chat_template
+                    tokenizer.chat_template or getattr(tokenizer, "default_chat_template", None)
             ), "Tokenizer/model must have chat template for sonnet dataset."
             input_requests = sample_sonnet_requests(
                 dataset_path=args.dataset_path,
@@ -577,6 +537,8 @@ def main(args: argparse.Namespace):
                 use_beam_search=args.use_beam_search,
                 request_rate=args.request_rate,
                 disable_tqdm=args.disable_tqdm,
+                drain_timeout=config['runtime']['client_drain_timeout'],
+                control_stdin=args.control_stdin,
             ))
     else:
         assert args.max_concurrent_requests, 'In the pressure_test mode, please set max_concurrent_requests'
@@ -591,6 +553,8 @@ def main(args: argparse.Namespace):
                 use_beam_search=args.use_beam_search,
                 request_rate=args.request_rate,
                 disable_tqdm=args.disable_tqdm,
+                drain_timeout=config['runtime']['client_drain_timeout'],
+                control_stdin=args.control_stdin,
                 max_concurrent_requests=args.max_concurrent_requests,
             ))
 
@@ -614,10 +578,14 @@ def main(args: argparse.Namespace):
         result_json["enable_chunked_prefill"] = args.enable_chunked_prefill
         result_json["enable_prefix_caching"] = args.enable_prefix_caching
         result_json["disable_custom_all_reduce"] = args.disable_custom_all_reduce
-        result_json["use_v2_block_manager"] = args.use_v2_block_manager
         result_json["block_size"] = args.block_size
-        result_json["scheduler_delay_factor"] = args.scheduler_delay_factor
         result_json["max_concurrent_requests"] = args.max_concurrent_requests
+        result_json.update(json.loads(args.candidate_json))
+        # Retain the string encoding expected by the historical-data loader.
+        for key in ('enable_chunked_prefill', 'enable_prefix_caching', 'disable_custom_all_reduce'):
+            result_json[key] = str(result_json[key])
+        result_json['pp'] = config['server']['pipeline_parallel_size']
+        result_json['fixed_config'] = config
         # Metadata
         if args.metadata:
             for item in args.metadata:
@@ -642,8 +610,7 @@ def main(args: argparse.Namespace):
         if args.result_dir:
             file_name = os.path.join(args.result_dir, file_name)
 
-        with open(file_name, "w") as outfile:
-            json.dump(result_json, outfile)
+        atomic_json(args.result_file or file_name, result_json)
 
 
 if __name__ == "__main__":
@@ -678,7 +645,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--endpoint",
         type=str,
-        default="/generate",
+        default="/v1/completions",
         help="API endpoint.",
     )
     parser.add_argument(
@@ -811,11 +778,6 @@ if __name__ == "__main__":
                         type=int,
                         help='maximum number of sequences per iteration')
     parser.add_argument(
-        '--scheduler-delay-factor',
-        type=float,
-        help='Apply a delay (of delay factor multiplied by previous'
-             'prompt latency) before scheduling next prompt.')
-    parser.add_argument(
         '--enable-chunked-prefill',
         type=str,
         choices=["True", "False"],
@@ -830,15 +792,14 @@ if __name__ == "__main__":
         type=str,
         choices=["True", "False"],
         help="""disable-custom-all-reduce to the benchmark_pipline.sh""")
-    parser.add_argument(
-        '--use-v2-block-manager',
-        type=str,
-        choices=["True", "False"],
-        help="""use-v2-block-manager to the benchmark_pipline.sh""")
+    parser.add_argument('--control-stdin', action='store_true')
+    parser.add_argument('--config', default='tuner_conf/runtime.json')
+    parser.add_argument('--result-file')
+    parser.add_argument('--candidate-json', default='{}')
     args = parser.parse_args()
 
     res_dir_path = os.environ.get("RES_DIR_PATH", None)
-    assert res_dir_path, 'please set environment variable RES_DIR_PATH'
-    args.result_dir = res_dir_path
+    if res_dir_path:
+        args.result_dir = res_dir_path
     print(f'Benchmarking Args: {args}')
     main(args)

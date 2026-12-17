@@ -1,0 +1,2 @@
+# Separate Linux GPU server environment (Python 3.12).
+vllm==0.28.0

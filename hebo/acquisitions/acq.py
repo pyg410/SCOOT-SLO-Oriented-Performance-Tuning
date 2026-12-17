@@ -19,14 +19,12 @@ def get_hard_constr(x, max_sequence_length, num_hard_constr, py, space):
     out_hard_constr = torch.zeros(py.shape[0], num_hard_constr)
     if num_hard_constr > 0 and space:
         condition_id_chunked = space.numeric_names.index("enable_chunked_prefill")
-        condition_id_prefix = space.numeric_names.index("enable_prefix_caching")
         constr_id_max_seqs = space.numeric_names.index("max_num_seqs")
         constr_id_max_batched_tokens = space.numeric_names.index("max_num_batched_tokens")
 
         out_hard_constr[:, 0] = (1 - x[:, condition_id_chunked]) * (
                 max_sequence_length - x[:, constr_id_max_batched_tokens]) - 1e-5
         out_hard_constr[:, 1] = x[:, constr_id_max_seqs] - x[:, constr_id_max_batched_tokens]
-        out_hard_constr[:, 2] = x[:, condition_id_chunked] + x[:, condition_id_prefix] - 1.0
     return out_hard_constr
 
 def get_hidden_constr(x, xe, rf_with_thres, num_hidden_constr, py, space):

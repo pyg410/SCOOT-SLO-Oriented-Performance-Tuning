@@ -34,29 +34,31 @@ def get_ref_config(key):
             ref_value = tuner_conf[key]
     return ref_value
 
-def read_historical_data(res_dir_path):
+def read_historical_data(res_dir_path, num_obj=3):
     xx = []
     yy = []
     for root, dirs, files in os.walk(res_dir_path):
-        for name in files:
+        for name in sorted(files):
             file_path = os.path.join(root, name)
             if not file_path.split('/')[-1].startswith("vllm"):
                 continue
             with open(file_path, 'r') as f:
                 res = json.load(f)
 
+            if (res.get('commit_state') != 'committed'
+                    or res.get('lifecycle', {}).get('schema_version') != 1
+                    or res.get('lifecycle', {}).get('state') != 'CLEANED'):
+                continue
             xx.append({"tp": res['tp'],
                        "max_num_seqs": res["max_num_seqs"],
                        "max_num_batched_tokens": res["max_num_batched_tokens"],
                        "block_size": res["block_size"],
                        "enable_chunked_prefill": [True if res["enable_chunked_prefill"] == 'True' else False][0],
-                       "scheduler_delay_factor": int(res["scheduler_delay_factor"] * 10),
                        "enable_prefix_caching": [True if res["enable_prefix_caching"] == 'True' else False][0],
                        "disable_custom_all_reduce": [True if res["disable_custom_all_reduce"] == 'True' else False][0],
-                       "use_v2_block_manager": [True if res["use_v2_block_manager"] == 'True' else False][0]}
-                    )
+                    })
             yy.append([-1 * res["request_throughput"],
                        res["mean_ttft_ms"],
                        res["mean_tpot_ms"]
-                       ])
+                       ][:num_obj])
     return xx, yy

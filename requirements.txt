@@ -1,14 +1,18 @@
-vllm==0.5.5
-transformers_stream_generator
+# Tuner/client environment: Python 3.10 or 3.11. Install vLLM separately.
+torch>=2.0,<2.6
+transformers>=4.44,<5
+aiohttp>=3.9,<4
+tqdm
 
 # hebo independents
-numpy>=1.16,<1.25
+numpy>=1.26,<2
 pandas>=1.0.1
-pymoo>=0.6.0
+pymoo==0.6.0.1
 scikit-learn>=0.22
 gpytorch>=1.4.0
-GPy>=1.9.9
+GPy==1.13.2
 catboost>=0.24.4
 xgboost
 lightgbm
 disjoint-set
+psutil>=5.9

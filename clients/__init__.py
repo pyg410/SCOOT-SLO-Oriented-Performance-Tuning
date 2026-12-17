@@ -1,1 +1,1 @@
-# this is cloned from vllm version 0.3.3
+"""SCOOT benchmark client for the vLLM OpenAI-compatible API."""
